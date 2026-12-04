@@ -134,3 +134,4 @@ ftp-root
 .cursor
 .lintcache
 .npmcache
+/_tools/

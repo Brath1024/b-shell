@@ -38,7 +38,13 @@ class Transfer {
     this.isUpload = isd
     this.isDirectory = isDirectory
     this.options = options
-    this.concurrency = options.concurrency || 64
+    // 64 outstanding SFTP requests is more than many servers (and corporate
+    // SFTP gateways) accept: they answer the excess with SSH_FX_FAILURE, which
+    // reaches the user as "Failure" and leaves a truncated file behind. Small
+    // files never noticed because the loop below shrinks the window to fit the
+    // file; anything past 2 MB got the full 64. 16 keeps ~512 KB in flight,
+    // which is still fast over a LAN and far friendlier to strict servers.
+    this.concurrency = options.concurrency || 16
     this.chunkSize = options.chunkSize || 32768
     this.mode = options.mode
     this.encode = encode
@@ -171,6 +177,7 @@ class Transfer {
   // from https://github.com/mscdex/ssh2-streams/blob/master/lib/sftp.js
   fastXfer () {
     const { src, srcPath } = this
+    this.phase = 'open-src'
     src.open(srcPath, 'r', this.onSrcOpen)
   }
 
@@ -185,12 +192,13 @@ class Transfer {
     const th = this
 
     th.srcHandle = sourceHandle
+    th.phase = 'stat'
 
     src.fstat(th.srcHandle, this.tryStat)
   }
 
   tryStat = (err, attrs) => {
-    const { src, dst, srcPath, dstPath } = this
+    const { src, dst, srcPath } = this
     const th = this
     if (err) {
       if (src !== fs) {
@@ -207,7 +215,49 @@ class Transfer {
       return th.onError(err)
     }
     this.fsize = attrs.size
-    dst.open(dstPath, 'w', this.onDstOpen)
+    this.phase = 'open-dst'
+    dst.open(this.prepareDstPath(), 'w', this.onDstOpen)
+  }
+
+  // Uploads are written to a temporary sibling file and renamed once every
+  // byte has landed. Opening the destination directly means a failed transfer
+  // leaves a truncated or empty file behind -- which is exactly what users
+  // report as "the upload produced a 0 byte file" -- and it also destroys a
+  // pre-existing file the instant the transfer starts, before we know whether
+  // it can succeed.
+  prepareDstPath = () => {
+    const { dst, dstPath } = this
+    const isRemote = dst !== fs
+    if (!isRemote || this.isDirectory) {
+      this.openDstPath = dstPath
+      return dstPath
+    }
+    const suffix = '.bshell-part'
+    if (dstPath.toLowerCase().endsWith(suffix)) {
+      this.openDstPath = dstPath
+      return dstPath
+    }
+    this.openDstPath = dstPath + suffix
+    this.tmpDstPath = this.openDstPath
+    return this.openDstPath
+  }
+
+  renamePartial = (cb) => {
+    const tmp = this.tmpDstPath
+    this.tmpDstPath = undefined
+    if (!tmp || !this.dst || !this.dst.rename) {
+      return cb()
+    }
+    this.dst.rename(tmp, this.dstPath, err => cb(err))
+  }
+
+  discardPartial = (cb) => {
+    const tmp = this.tmpDstPath
+    this.tmpDstPath = undefined
+    if (!tmp || !this.dst || !this.dst.unlink) {
+      return cb()
+    }
+    this.dst.unlink(tmp, () => cb())
   }
 
   onDstOpen = (err, destHandle) => {
@@ -242,34 +292,53 @@ class Transfer {
     function onerror (err) {
       if (hadError) return
       hadError = true
+      // Remember which step died: "Failure" on its own tells the user nothing
+      // about whether the server refused the open, the write or the rename.
+      if (err && !th.phase) {
+        th.phase = 'write'
+      }
       const canCloseSrc = th.srcHandle && (src === fs || (src.outgoing && src.outgoing.state === 'open'))
       const canCloseDst = th.dstHandle && (dst === fs || (dst.outgoing && dst.outgoing.state === 'open'))
+
+      const finish = () => {
+        if (err) {
+          th.discardPartial(() => th.onError(err))
+        } else {
+          // The whole file is on the wire: only now may the destination name
+          // be swapped in, so a half-written upload never looks like a result.
+          th.renamePartial(renameErr => {
+            if (renameErr) {
+              th.phase = 'rename'
+              return th.onError(renameErr)
+            }
+            th.onEnd()
+          })
+        }
+      }
 
       const closeHandles = () => {
         let left = 0
         if (canCloseSrc) ++left
         if (canCloseDst) ++left
-        const finish = () => {
+        const done = () => {
           if (--left === 0) {
-            if (err) th.onError(err)
-            else th.onEnd()
+            finish()
           }
         }
         if (left === 0) {
-          if (err) th.onError(err)
-          else th.onEnd()
+          finish()
           return
         }
         if (canCloseSrc) {
           src.close(th.srcHandle, () => {
             th.srcHandle = undefined
-            finish()
+            done()
           })
         }
         if (canCloseDst) {
           dst.close(th.dstHandle, () => {
             th.dstHandle = undefined
-            finish()
+            done()
           })
         }
       }
@@ -301,18 +370,26 @@ class Transfer {
     }
 
     if (mode !== undefined) {
+      const chmodPath = th.openDstPath || dstPath
       dst.fchmod(th.dstHandle, mode, function tryAgain (err) {
         if (err) {
           // Try chmod() for sftp servers that may not support fchmod() for
           // whatever reason
-          dst.chmod(dstPath, mode, function (err_) {
+          dst.chmod(chmodPath, mode, function (err_) {
             tryAgain()
           })
           return
         }
-        startReads()
+        beginWrite()
       })
     } else {
+      beginWrite()
+    }
+
+    // Until the first byte is on the wire the failure is still an "open"
+    // problem; from here on it is a write problem, and the report should say so.
+    function beginWrite () {
+      th.phase = 'write'
       startReads()
     }
 
@@ -411,11 +488,20 @@ class Transfer {
     if (!err) {
       return this.onEnd()
     }
+    // The raw SFTP status string ("Failure", "Permission denied") has no room
+    // for the one question a user actually has -- which file, and on which
+    // side? Ship the code and the path so the renderer can say something
+    // actionable instead of reprinting the stack.
+    const isUpload = this.dst !== fs
     ws && ws.s({
       id: 'transfer:err:' + id,
       error: {
         message: err.message,
-        stack: err.stack
+        stack: err.stack,
+        code: err.code,
+        remotePath: isUpload ? this.dstPath : this.srcPath,
+        direction: isUpload ? 'upload' : 'download',
+        phase: this.phase || ''
       }
     })
   }

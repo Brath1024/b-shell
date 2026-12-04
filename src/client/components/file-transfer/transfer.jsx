@@ -11,6 +11,7 @@ import {
 } from '../sftp/file-read'
 import resolve from '../../common/resolve'
 import sanitizeFilename from '../../common/sanitize-filename'
+import { humanizeTransferError } from '../../common/transfer-error'
 import { refsTransfers, refsStatic, refs } from '../common/ref'
 import './transfer.styl'
 
@@ -690,11 +691,13 @@ export default class TransportAction extends Component {
   }
 
   onError = (e) => {
-    const up = {
+    // `e.message` may be nothing but the SFTP status name ("Failure"), so the
+    // panel gets the actionable sentence and the raw text stays in the log.
+    const text = humanizeTransferError(e) || e.message
+    this.onEnd({
       status: 'exception',
-      error: e.message
-    }
-    this.onEnd(up)
+      error: text
+    })
     window.store.onError(e)
   }
 

@@ -4,6 +4,7 @@
 
 import generate from './uid.js'
 import initWs from './ws.js'
+import { makeTransferError } from './transfer-error.js'
 
 const keys = window.pre.transferKeys
 
@@ -65,7 +66,7 @@ class Transfer {
         return
       }
       th.finished = true
-      onError(new Error('Connection lost'))
+      onError(makeTransferError({ code: 7, message: 'Connection lost' }))
       th.onDestroy(ws)
     }
     ws.once((arg) => {
@@ -83,7 +84,7 @@ class Transfer {
       th.finished = true
       console.debug('sftp transfer error')
       console.debug(arg.error.stack)
-      onError(new Error(arg.error.message))
+      onError(makeTransferError(arg.error))
       th.onDestroy(ws)
     }, 'transfer:err:' + id, onClose)
   }
