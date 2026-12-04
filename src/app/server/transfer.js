@@ -8,6 +8,7 @@ const _ = require('../lib/lodash.js')
 const log = require('../common/log')
 
 const { FolderTransfer } = require('ssh2-scp/folder-transfer')
+const { scanFolder, makeFilter } = require('./transfer-scan')
 
 class Transfer {
   constructor ({
@@ -111,17 +112,48 @@ class Transfer {
   }
 
   ssh2ScpFolderTransfer = async (type) => {
+    let skipped = []
+    let scanSize = null
     try {
       const remotePath = type === 'download' ? this.srcPath : this.dstPath
       const localPath = type === 'download' ? this.dstPath : this.srcPath
+      // A folder upload packs the local tree with tar, and tar aborts on the
+      // first file it cannot read. On Windows that file is routinely something
+      // the system holds open exclusively (ntuser.dat.LOG2 next to the profile),
+      // so one locked file used to cost the user the entire upload. Probe first,
+      // hand tar a filter that drops the unreadable ones, and report them
+      // afterwards instead of failing the batch.
+      let tarAdapter = tar
+      if (type === 'upload') {
+        const scan = scanFolder(localPath)
+        skipped = scan.skipped
+        if (skipped.length > 0) {
+          tarAdapter = {
+            c: (opts = {}, files) => tar.c(
+              Object.assign({}, opts, { filter: makeFilter(localPath, skipped) }),
+              files
+            ),
+            x: (opts) => tar.x(opts)
+          }
+          // The unpacked size of the readable files is the only total the
+          // archive can reach; the packer's own walk would count the skipped
+          // ones and leave the progress bar stuck short of 100%.
+          scanSize = scan.size
+        }
+      }
       const folderOpts = {
         type,
         remotePath,
         localPath,
         chunkSize: this.chunkSize,
         onProgress: (transferred, total) => {
+          // `total` is the unpacked size of the readable files, while
+          // `transferred` counts the archive bytes on the wire, which are
+          // always larger (tar headers and padding). Clamp so the UI never
+          // shows more than "7.2 MB / 7.0 MB".
+          const cap = total || transferred
           this.onData({
-            transferred,
+            transferred: Math.min(transferred, cap),
             total
           })
         }
@@ -130,16 +162,23 @@ class Transfer {
         folderOpts.iconv = require('iconv-lite')
         folderOpts.encoding = this.encode
       }
-      this.scpTransfer = new FolderTransfer(this.conn, tar, folderOpts)
+      this.scpTransfer = new FolderTransfer(this.conn, tarAdapter, folderOpts)
+      if (scanSize !== null && this.scpTransfer) {
+        this.scpTransfer.getLocalFolderSize = async () => scanSize
+      }
       await this.scpTransfer.startTransfer()
       const state = this.scpTransfer.getState
         ? this.scpTransfer.getState()
         : {}
       this.onEnd({
         transferred: state.transferred,
-        size: state.total
+        size: state.total,
+        skipped: skipped.length,
+        skippedFiles: skipped.slice(0, 5).map(d => d.path)
       })
     } catch (err) {
+      err && (err.skipped = skipped.length)
+      err && (err.skippedFiles = skipped.slice(0, 5).map(d => d.path))
       this.onError(err)
     }
   }
@@ -501,7 +540,12 @@ class Transfer {
         code: err.code,
         remotePath: isUpload ? this.dstPath : this.srcPath,
         direction: isUpload ? 'upload' : 'download',
-        phase: this.phase || ''
+        phase: this.phase || '',
+        // Files the folder scan had to drop before packing. Without this the
+        // user gets an unrelated-looking failure with no hint that the folder
+        // contained locked system files at all.
+        skipped: err.skipped || 0,
+        skippedFiles: err.skippedFiles || []
       }
     })
   }

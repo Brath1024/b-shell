@@ -11,7 +11,8 @@ import {
 } from '../sftp/file-read'
 import resolve from '../../common/resolve'
 import sanitizeFilename from '../../common/sanitize-filename'
-import { humanizeTransferError } from '../../common/transfer-error'
+import { humanizeTransferError, transferSkippedNotice } from '../../common/transfer-error'
+import { notification } from '../common/notification'
 import { refsTransfers, refsStatic, refs } from '../common/ref'
 import './transfer.styl'
 
@@ -138,6 +139,17 @@ export default class TransportAction extends Component {
   onEnd = (update = {}) => {
     if (this.onCancel) {
       return
+    }
+    // A folder upload skips the files the system will not let us read and still
+    // finishes. Saying nothing would leave the user convinced the folder synced.
+    if (update.skipped > 0 && update.status !== 'exception') {
+      const notice = transferSkippedNotice(update)
+      if (notice) {
+        notification.warning({
+          message: notice.title,
+          description: notice.description
+        })
+      }
     }
     const {
       transfer,

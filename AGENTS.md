@@ -150,7 +150,7 @@ node --test src/test/unit-ci/*.spec.js               # 全量，正常 3 分钟�
 
 ## 8. 发布到 Gitee
 
-当前已发布版本：`v5.11.8-bshell.4`（单文件 84.0 MB：`b-shell-5.11.8-bshell.4-win-x64-portable.7z`，SHA256 `462BEF7FF1CD220A540D93976BB0931172E58DF277FC4D099BFB18ECE30FBA28`，见 [docs/release-b4.md](docs/release-b4.md)）。上一版 `v5.11.8-bshell.3`（87.8 MB）仍保留。
+当前已发布版本：`v5.11.8-bshell.5`（单文件 84.0 MB：`b-shell-5.11.8-bshell.5-win-x64-portable.7z`，SHA256 `F2C7298FD1A1FB7C6F2E4DDD01348388ABA7E85AC7BB0DB24D8BF10E9F45AA1D`，见 [docs/release-b5.md](docs/release-b5.md)）。上一版 `v5.11.8-bshell.4`（84.0 MB）仍保留。
 完整复现步骤、耗时与踩坑记录见 [docs/handover.md](docs/handover.md) 第 3 节。
 
 ```powershell
@@ -225,7 +225,7 @@ Remove-Item dxcompiler.dll,dxil.dll,vk_swiftshader.dll,vk_swiftshader_icd.json,v
 
 ---
 
-## 10.1 SFTP 传输失败的正确姿势（5.11.8-bshell.4 起）
+## 10.1 SFTP 传输失败的正确姿势（5.11.8-bshell.4 起，.5 补目录上传）
 
 - 上传先写 `<目标>.bshell-part`，成功才 `rename`，失败 `unlink`。**不要改回直接 `dst.open(dstPath,"w")`**：那样失败会留 0 字节空壳，还会在开始瞬间截断服务器上已有的同名文件。
 - 错误必须带 `code`/`remotePath`/`direction`/`phase` 四件套（`src/app/server/transfer.js` 的 `onError`），前端 `src/client/common/transfer-error.js` 负责翻译成人话。只发 `message` 会让用户看到 `Failure` 这种状态码名字。

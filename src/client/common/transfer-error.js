@@ -33,6 +33,47 @@ const BY_NAME = {
   OP_UNSUPPORTED: 8
 }
 
+// Not every transfer fails at the SFTP layer: a folder upload packs the local
+// tree first, so the local filesystem can be the one refusing. Node reports
+// those with an errno and no status code, and they used to fall through to the
+// generic sentence, printing "EBUSY: resource busy or locked, open
+// 'C:\Users\...\ntuser.dat.LOG2'" verbatim.
+const ERRNO = {
+  EBUSY: 'busy',
+  ELOCKED: 'busy',
+  EACCES: 'noAccess',
+  EPERM: 'noAccess',
+  ENOSPC: 'noSpace',
+  EDQUOT: 'noSpace',
+  EROFS: 'readOnlyFs',
+  ENAMETOOLONG: 'nameTooLong',
+  ENOENT: 'localMissing',
+  ELOOP: 'loop',
+  EMFILE: 'tooMany',
+  ENFILE: 'tooMany'
+}
+
+// Node's errno messages embed the offending local path: "EBUSY: resource busy
+// or locked, open 'C:\Users\me\ntuser.dat.LOG2'". For a *local* read failure
+// that path is the useful one -- the remote destination tells the user nothing.
+const localPathOf = (error) => {
+  const m = /'([^']+)'/.exec(String((error && error.message) || ''))
+  return m ? m[1] : ''
+}
+
+const errnoOf = (error) => {
+  if (!error) {
+    return null
+  }
+  if (typeof error.code === 'string' && ERRNO[error.code] !== undefined) {
+    return error.code
+  }
+  // Node puts the syscall and the path into the message; the errno is the
+  // leading token.
+  const m = /^(E[A-Z]+):/.exec(String(error.message || ''))
+  return m && ERRNO[m[1]] !== undefined ? m[1] : null
+}
+
 const DICT = {
   zh: {
     noSuchFile: '服务器上没有这个路径：{path}',
@@ -57,6 +98,25 @@ const DICT = {
     unsupportedNoPath: '服务器不支持这个操作',
     connectionLostNoPath: '连接已断开，传输中断',
     badMessageNoPath: '服务器返回了无法识别的响应',
+    busy: '本地文件 {path} 正被其他程序占用，无法读取',
+    busyHint: '这是 Windows 系统文件（如 ntuser.dat.LOG2）或正在被编辑的文件，已被跳过；其余文件会正常传输。',
+    noAccess: '没有权限读取本地文件 {path}',
+    noAccessHint: '检查该文件或目录的权限，或换一个位置重新选择。',
+    noSpace: '磁盘空间不足，无法读取 {path} 所在目录',
+    noSpaceHint: '清理磁盘后重试。',
+    readOnlyFs: '{path} 位于只读文件系统上',
+    readOnlyFsHint: '换一个可写的位置。',
+    nameTooLong: '文件名过长：{path}',
+    nameTooLongHint: '服务器或文件系统对路径长度有限制，缩短目录层级后重试。',
+    localMissing: '本地文件已不存在：{path}',
+    localMissingHint: '文件可能在传输开始后被移动或删除。',
+    loop: '符号链接形成循环：{path}',
+    loopHint: '该目录里有指向自身的链接，已跳过。',
+    tooMany: '打开的文件过多，无法读取 {path}',
+    tooManyHint: '稍后重试，或分批传输。',
+    skippedTitle: '部分文件已跳过',
+    skippedNote: '已跳过 {n} 个无法读取的文件',
+    skippedNoteHint: '包括 {sample}。',
     generic: '传输失败：{message}'
   },
   en: {
@@ -82,6 +142,25 @@ const DICT = {
     unsupportedNoPath: 'The server does not support this operation',
     connectionLostNoPath: 'The connection dropped mid-transfer',
     badMessageNoPath: 'The server sent a response we cannot read',
+    busy: 'Local file {path} is locked by another program',
+    busyHint: 'This is a Windows system file (such as ntuser.dat.LOG2) or a file still being written; it was skipped and the rest of the folder goes through.',
+    noAccess: 'No permission to read the local file {path}',
+    noAccessHint: 'Check the mode of that file or folder, or pick a different location.',
+    noSpace: 'Not enough disk space to read {path}',
+    noSpaceHint: 'Free up space and try again.',
+    readOnlyFs: '{path} is on a read-only filesystem',
+    readOnlyFsHint: 'Pick a writable location.',
+    nameTooLong: 'The file name is too long: {path}',
+    nameTooLongHint: 'The server or filesystem caps the path length; flatten the folders and retry.',
+    localMissing: 'The local file is gone: {path}',
+    localMissingHint: 'It may have been moved or deleted after the transfer started.',
+    loop: 'Symlinks form a loop at {path}',
+    loopHint: 'That folder links back to itself, so it was skipped.',
+    tooMany: 'Too many open files to read {path}',
+    tooManyHint: 'Retry later, or transfer in smaller batches.',
+    skippedTitle: 'Some files were skipped',
+    skippedNote: 'Skipped {n} unreadable file(s)',
+    skippedNoteHint: 'Including {sample}.',
     generic: 'Transfer failed: {message}'
   }
 }
@@ -89,6 +168,21 @@ const DICT = {
 const getLang = () => {
   const lang = String(window.store?.config?.language || 'en_us')
   return lang.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+}
+
+/**
+ * Title + body for the "finished, but not everything arrived" case. Exported so
+ * the panel does not have to hardcode any Chinese or English of its own.
+ */
+export const transferSkippedNotice = (payload = {}) => {
+  const description = describeSkipped(payload)
+  if (!description) {
+    return null
+  }
+  return {
+    title: getDict().skippedTitle,
+    description
+  }
 }
 
 const getDict = () => DICT[getLang()]
@@ -138,6 +232,11 @@ export const makeTransferError = (raw = {}) => {
   err.direction = raw.direction
   err.phase = raw.phase
   err.remoteStack = raw.stack
+  // A folder upload drops the files it cannot read instead of failing, so the
+  // count has to survive into the sentence: "3 files skipped" is the difference
+  // between a success the user trusts and a silent data loss.
+  err.skipped = raw.skipped || 0
+  err.skippedFiles = raw.skippedFiles || []
   err.userMessage = humanizeTransferError(err)
   return err
 }
@@ -151,12 +250,12 @@ export const humanizeTransferError = (error) => {
     return ''
   }
   const dict = getDict()
-  const code = codeOf(error)
+  const errno = errnoOf(error)
   // Older payloads carry no path. Substituting a noun keeps the sentence
   // grammatical -- blanking the placeholder leaves "write to  --" behind.
-  const rawPath = error.path || error.remotePath || ''
+  const rawPath = (errno && localPathOf(error)) || error.path || error.remotePath || ''
   const path = rawPath || (getLang() === 'zh' ? '该文件' : 'that file')
-  const name = blockName(code)
+  const name = errno ? ERRNO[errno] : blockName(codeOf(error))
   const phrase = dict[rawPath ? name : name + 'NoPath'] || dict[name] || dict.generic
   const main = tidy(fill(phrase, { path, message: error.message || 'unknown error' }))
   const extra = dict[name + 'Hint']
@@ -167,6 +266,31 @@ export const humanizeTransferError = (error) => {
   }
   if (phase) {
     parts.push(dict[phase])
+  }
+  // A folder upload can drop locked files and still succeed; say how many so
+  // "the count does not match" is never a mystery.
+  const skipped = describeSkipped(error)
+  if (skipped) {
+    parts.push(skipped)
+  }
+  return parts.join(' ')
+}
+
+/**
+ * The "3 files were skipped" sentence on its own, for the success path -- a
+ * transfer that finished is not an error, but the user still has to know the
+ * folder did not arrive in full.
+ */
+export const describeSkipped = (payload = {}) => {
+  const n = Number(payload.skipped || 0)
+  if (n <= 0) {
+    return ''
+  }
+  const dict = getDict()
+  const sample = (payload.skippedFiles || []).join(', ')
+  const parts = [tidy(fill(dict.skippedNote, { n }))]
+  if (sample) {
+    parts.push(tidy(fill(dict.skippedNoteHint, { sample })))
   }
   return parts.join(' ')
 }
