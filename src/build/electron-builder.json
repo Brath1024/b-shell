@@ -8,6 +8,7 @@
   "electronLanguages": [
     "en-US"
   ],
+  "electronDist": "node_modules/electron/dist",
   "files": [
     "**/*",
     "!**/*.map",
