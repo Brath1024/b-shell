@@ -232,6 +232,12 @@ Remove-Item dxcompiler.dll,dxil.dll,vk_swiftshader.dll,vk_swiftshader_icd.json,v
 - 并发写窗口 16（原 64）。64 × 32 KB 的密度会让不少服务器/网关回 `SSH_FX_FAILURE`，且**小文件因为窗口自动收窄而看不出来**，只在 2 MB 以上暴露。
 - 复现/验证：`_tools/sftp-srv.js`（`REJECT_WRITE=65536` 让服务器从该偏移起对 WRITE 回 FAILURE）+ `work/app/repro-upload.js`。**`repro-upload.js` 必须放在 `work/app` 跑**，因为它 require 的 `runtime-constants.js` 需要同目录 package.json。
 - `notification.error` 的 `message` 只放一行标题，`description` 放最多 3 帧栈（`src/client/common/error-handler.jsx`）。
+- **目录上传是一条 tar 流，不是逐个文件**：`shouldUseFolderTransfer` 命中后走 `FolderTransfer`，本地 `tar.c` 打包、远端 `tar -xf` 解包。`node-tar` 只要有一个条目读失败就整条流报错，所以 Windows 上被独占的 `ntuser.dat.LOG2` 会让整个目录上传失败。上传前必须先 `scanFolder(localPath)`（`src/app/server/transfer-scan.js`），把打不开的路径交给 `tar.c` 的 `filter`，并把这批路径随 `onEnd` 带给界面。**不要试图 catch 那个错就完**——用户真正想要的是其余文件照常传上去。
+- **系统文件直接在扫描阶段排除**：`ntuser.dat*`、`usrclass.dat*`、`pagefile.sys`、`hiberfil.sys`、`swapfile.sys`、`System Volume Information`、`$Recycle.Bin` 等既不值得传也不该传。
+- **Windows 的独占锁只有在 `open` 时才报 EBUSY**，`stat` 会正常返回大小。判断可读性必须真的 `openSync` 一次，别用 `access` 或 `stat` 推断。
+- **Node errno 也要翻译**（`EBUSY`/`EACCES`/`ENOSPC`/`EROFS`/`ELOOP`…）。`transfer-error.js` 的 `ERRNO` 表负责这件事，并且优先取 `message` 里那个本地路径——本地读失败的场景里，远端路径对用户没有意义。
+- **进度条要按源大小截断**：tar 归档字节数含头部与填充，恒大于源文件解包大小，不 `Math.min` 会出现「7.2 MB / 7.0 MB」。
+- 目录上传的复现比单文件麻烦：`_tools/sftp-srv.js` 必须实现 `exec`（`mkdir -p && tar -xf -`），命令在 `session.emit('exec', accept, reject, { command })` 的**第三个参数**里，不在 `stream._command`；`uname -s` 这类探针要立即回包，否则 `getRemotePlatform()` 等不到 stdin EOF 会挂死。验证脚本 `work/app/repro-folder-upload.js`（`REMOTE_DIR` 传相对路径，绝对路径会被 `confine()` 二次拼接）。
 
 ## 11. 已知限制 / 后续可做
 
