@@ -82,6 +82,10 @@ const DICT = {
     permissionDeniedHint: '检查该目录的属主和权限，或换一个有写权限的目录。',
     failure: '服务器拒绝写入文件 {path}',
     failureHint: '常见原因：磁盘空间不足、配额超限，或该目录是只读挂载。',
+    diskFull: '服务器磁盘已满，无法写入 {path}',
+    diskFullHint: '该分区剩余 {free}，总共 {total}。这不是权限或网络问题——服务器上确实没有空间了，清理空间或换一台机器再传。',
+    diskFullNoPath: '服务器磁盘已满，无法写入',
+    diskFullNoPathHint: '目标分区剩余 {free}，总共 {total}。清理空间或换一台机器再传。',
     unsupported: '服务器不支持这个操作：{path}',
     unsupportedHint: '部分精简版 SFTP 服务（或 FTP 网关）不支持该请求，可改用 SCP 方式。',
     connectionLost: '连接已断开，传输中断：{path}',
@@ -92,6 +96,7 @@ const DICT = {
     phaseWrite: '写数据失败',
     phaseRename: '写入完成后重命名失败',
     phaseStat: '读取源文件信息失败',
+    phasePreflight: '传输前检查目标空间时失败',
     noSuchFileNoPath: '服务器上没有这个路径',
     permissionDeniedNoPath: '没有写入权限',
     failureNoPath: '服务器拒绝了写入请求',
@@ -126,6 +131,10 @@ const DICT = {
     permissionDeniedHint: 'Check the owner and mode of that directory, or pick a writable one.',
     failure: 'The server refused to write {path}',
     failureHint: 'Usually a full disk, an exceeded quota, or a read-only mount.',
+    diskFull: 'The server is out of disk space, so {path} was not written',
+    diskFullHint: 'The filesystem has {free} free of {total}. This is not a permission or network problem -- the machine really has no room left. Free some space there, or upload to another host.',
+    diskFullNoPath: 'The server is out of disk space',
+    diskFullNoPathHint: 'The filesystem has {free} free of {total}. Free some space there, or upload to another host.',
     unsupported: 'The server does not support this operation: {path}',
     unsupportedHint: 'Some stripped-down SFTP servers and FTP gateways reject it; try the SCP fallback.',
     connectionLost: 'The connection dropped mid-transfer: {path}',
@@ -136,6 +145,7 @@ const DICT = {
     phaseWrite: 'failed while writing data',
     phaseRename: 'failed to rename after writing',
     phaseStat: 'failed to read the source file',
+    phasePreflight: 'failed the free-space check before transferring',
     noSuchFileNoPath: 'That path does not exist on the server',
     permissionDeniedNoPath: 'No permission to write there',
     failureNoPath: 'The server refused the write',
@@ -237,6 +247,10 @@ export const makeTransferError = (raw = {}) => {
   // between a success the user trusts and a silent data loss.
   err.skipped = raw.skipped || 0
   err.skippedFiles = raw.skippedFiles || []
+  // statvfs numbers, when the main process managed to read them. They turn the
+  // vague SSH_FX_FAILURE into "the disk is full: 0 B free of 97.9 GB".
+  err.freeBytes = raw.freeBytes
+  err.totalBytes = raw.totalBytes
   err.userMessage = humanizeTransferError(err)
   return err
 }
@@ -255,14 +269,26 @@ export const humanizeTransferError = (error) => {
   // grammatical -- blanking the placeholder leaves "write to  --" behind.
   const rawPath = (errno && localPathOf(error)) || error.path || error.remotePath || ''
   const path = rawPath || (getLang() === 'zh' ? '该文件' : 'that file')
-  const name = errno ? ERRNO[errno] : blockName(codeOf(error))
+  const space = serverSpace(error)
+  const name = space
+    ? 'diskFull'
+    : (errno ? ERRNO[errno] : blockName(codeOf(error)))
   const phrase = dict[rawPath ? name : name + 'NoPath'] || dict[name] || dict.generic
-  const main = tidy(fill(phrase, { path, message: error.message || 'unknown error' }))
+  const main = tidy(fill(phrase, {
+    path,
+    message: error.message || 'unknown error',
+    free: space ? fmtBytes(space.freeBytes) : '',
+    total: space ? fmtBytes(space.totalBytes) : ''
+  }))
   const extra = dict[name + 'Hint']
   const phase = phaseName(error.phase)
   const parts = [main]
   if (extra) {
-    parts.push(tidy(fill(extra, { path })))
+    parts.push(tidy(fill(extra, {
+      path,
+      free: space ? fmtBytes(space.freeBytes) : '',
+      total: space ? fmtBytes(space.totalBytes) : ''
+    })))
   }
   if (phase) {
     parts.push(dict[phase])
@@ -274,6 +300,39 @@ export const humanizeTransferError = (error) => {
     parts.push(skipped)
   }
   return parts.join(' ')
+}
+
+// SFTP reports an out-of-space write as the generic SSH_FX_FAILURE, so the
+// status code alone cannot tell "disk full" from "quota" or "read-only mount".
+// The main process asks statvfs@openssh.com after such a failure and ships the
+// numbers; a filesystem with (next to) nothing left is the common case by far.
+const NEARLY_FULL_BYTES = 1024 * 1024
+
+const serverSpace = (error) => {
+  const free = Number(error.freeBytes)
+  const total = Number(error.totalBytes)
+  if (!isFinite(free) || !isFinite(total) || total <= 0) {
+    return null
+  }
+  const nearlyFull = free <= NEARLY_FULL_BYTES || free / total < 0.005
+  return nearlyFull ? { freeBytes: free, totalBytes: total } : null
+}
+
+const fmtBytes = (n) => {
+  const v = Number(n)
+  if (!isFinite(v) || v < 0) {
+    return ''
+  }
+  if (v >= 1024 * 1024 * 1024) {
+    return (v / (1024 * 1024 * 1024)).toFixed(1) + ' GB'
+  }
+  if (v >= 1024 * 1024) {
+    return (v / (1024 * 1024)).toFixed(1) + ' MB'
+  }
+  if (v >= 1024) {
+    return (v / 1024).toFixed(1) + ' KB'
+  }
+  return v + ' B'
 }
 
 /**
@@ -325,6 +384,8 @@ const phaseName = (phase) => {
       return 'phaseRename'
     case 'stat':
       return 'phaseStat'
+    case 'preflight':
+      return 'phasePreflight'
     default:
       return ''
   }

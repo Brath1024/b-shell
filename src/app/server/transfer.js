@@ -124,9 +124,11 @@ class Transfer {
       // hand tar a filter that drops the unreadable ones, and report them
       // afterwards instead of failing the batch.
       let tarAdapter = tar
+      let folderSize = null
       if (type === 'upload') {
         const scan = scanFolder(localPath)
         skipped = scan.skipped
+        folderSize = scan.size
         if (skipped.length > 0) {
           tarAdapter = {
             c: (opts = {}, files) => tar.c(
@@ -139,6 +141,20 @@ class Transfer {
           // archive can reach; the packer's own walk would count the skipped
           // ones and leave the progress bar stuck short of 100%.
           scanSize = scan.size
+        }
+        // Same reasoning as the single-file path: a folder that cannot fit is
+        // worth rejecting before the upload starts, not after the server's
+        // tar exits with a bare "Failure".
+        const space = await new Promise(resolve => this.probeServerSpace(remotePath, resolve))
+        if (space && folderSize > space.freeBytes) {
+          const noSpace = new Error('Failure')
+          noSpace.code = 4
+          noSpace.freeBytes = space.freeBytes
+          noSpace.totalBytes = space.totalBytes
+          noSpace.skipped = skipped.length
+          noSpace.skippedFiles = skipped.slice(0, 5).map(d => d.path)
+          this.phase = 'preflight'
+          throw noSpace
         }
       }
       const folderOpts = {
@@ -237,7 +253,7 @@ class Transfer {
   }
 
   tryStat = (err, attrs) => {
-    const { src, dst, srcPath } = this
+    const { src, srcPath } = this
     const th = this
     if (err) {
       if (src !== fs) {
@@ -254,8 +270,30 @@ class Transfer {
       return th.onError(err)
     }
     this.fsize = attrs.size
+    // Uploading to a filesystem with less free space than the file needs can
+    // only end one way, and finding that out after pushing two gigabytes over
+    // a VPN is a waste of the user's afternoon. Ask first -- the same statvfs
+    // extension the failure path uses, so both agree on the numbers.
+    if (this.dst !== fs && !this.isDirectory && this.fsize > 0) {
+      const dir = this.dstPath ? this.dstPath.replace(/[\\/][^\\/]*$/, '') || '/' : ''
+      return this.probeServerSpace(dir, space => {
+        if (space && space.freeBytes < this.fsize) {
+          const noSpace = new Error('Failure')
+          noSpace.code = 4
+          noSpace.freeBytes = space.freeBytes
+          noSpace.totalBytes = space.totalBytes
+          this.phase = 'preflight'
+          return th.onError(noSpace)
+        }
+        this.openDestination()
+      })
+    }
+    this.openDestination()
+  }
+
+  openDestination = () => {
     this.phase = 'open-dst'
-    dst.open(this.prepareDstPath(), 'w', this.onDstOpen)
+    this.dst.open(this.prepareDstPath(), 'w', this.onDstOpen)
   }
 
   // Uploads are written to a temporary sibling file and renamed once every
@@ -523,6 +561,51 @@ class Transfer {
     })
   }
 
+  // SFTP has no "disk full" status: OpenSSH answers a write that runs out of
+  // space with the generic SSH_FX_FAILURE, and so does a quota overrun or an
+  // immutable file. The one question the user has -- is it my connection or
+  // the server's disk? -- is answerable: statvfs@openssh.com reports free
+  // bytes for the target filesystem. Ask it whenever a write fails, and ship
+  // the numbers so the renderer can say "the disk is full" instead of
+  // "common causes include...".
+  probeServerSpace = (dirPath, report) => {
+    const sftp = this.dst !== fs ? this.dst : this.src
+    if (!sftp || !sftp.ext_openssh_statvfs) {
+      return report(null)
+    }
+    // The path we care about often does not exist yet -- a folder upload lets
+    // the server create the destination, and a file upload names a file that
+    // is not there. statvfs on a missing path fails, so walk up to the first
+    // ancestor that does exist; that is the filesystem the bytes land on.
+    const candidates = []
+    let current = dirPath || '/'
+    for (let i = 0; i < 8; i++) {
+      candidates.push(current)
+      const parent = current.replace(/[\\/][^\\/]*$/, '')
+      if (!parent || parent === current) {
+        break
+      }
+      current = parent
+    }
+    const tryNext = (index) => {
+      if (index >= candidates.length) {
+        return report(null)
+      }
+      sftp.ext_openssh_statvfs(candidates[index], (err, stats) => {
+        if (err || !stats) {
+          return tryNext(index + 1)
+        }
+        const free = Number(stats.f_bavail) * Number(stats.f_frsize)
+        const total = Number(stats.f_blocks) * Number(stats.f_frsize)
+        if (!isFinite(free) || !isFinite(total) || total <= 0) {
+          return tryNext(index + 1)
+        }
+        report({ freeBytes: free, totalBytes: total })
+      })
+    }
+    tryNext(0)
+  }
+
   onError = (err = '', id = this.id, ws = this.ws) => {
     if (!err) {
       return this.onEnd()
@@ -532,22 +615,39 @@ class Transfer {
     // side? Ship the code and the path so the renderer can say something
     // actionable instead of reprinting the stack.
     const isUpload = this.dst !== fs
-    ws && ws.s({
-      id: 'transfer:err:' + id,
-      error: {
-        message: err.message,
-        stack: err.stack,
-        code: err.code,
-        remotePath: isUpload ? this.dstPath : this.srcPath,
-        direction: isUpload ? 'upload' : 'download',
-        phase: this.phase || '',
-        // Files the folder scan had to drop before packing. Without this the
-        // user gets an unrelated-looking failure with no hint that the folder
-        // contained locked system files at all.
-        skipped: err.skipped || 0,
-        skippedFiles: err.skippedFiles || []
-      }
-    })
+    const send = (space) => {
+      ws && ws.s({
+        id: 'transfer:err:' + id,
+        error: {
+          message: err.message,
+          stack: err.stack,
+          code: err.code,
+          remotePath: isUpload ? this.dstPath : this.srcPath,
+          direction: isUpload ? 'upload' : 'download',
+          phase: this.phase || '',
+          // Files the folder scan had to drop before packing. Without this the
+          // user gets an unrelated-looking failure with no hint that the folder
+          // contained locked system files at all.
+          skipped: err.skipped || 0,
+          skippedFiles: err.skippedFiles || [],
+          freeBytes: space ? space.freeBytes : err.freeBytes,
+          totalBytes: space ? space.totalBytes : err.totalBytes
+        }
+      })
+    }
+    const failedWrite = err.code === 4 && this.phase === 'write'
+    // A folder upload never speaks SFTP for the payload: the server's own
+    // `mkdir -p && tar -xf -` does, so its stderr arrives as a plain Error
+    // ("No space left on device") with no status code at all. Treat any
+    // upload-side failure as worth a space probe -- it costs one round trip
+    // and it is the difference between "Failure" and "the disk is full".
+    const worthProbing = failedWrite || (isUpload && err.code === 4) || /no space left|disk full|quota/i.test(String(err.message || ''))
+    // The pre-flight check already knows the numbers; do not ask twice.
+    if (err.freeBytes !== undefined || !worthProbing || !isUpload) {
+      return send(null)
+    }
+    const dir = this.dstPath ? this.dstPath.replace(/[\\/][^\\/]*$/, '') || '/' : ''
+    this.probeServerSpace(dir, space => send(space))
   }
 
   pause = () => {
