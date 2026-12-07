@@ -148,9 +148,21 @@ node --test src/test/unit-ci/*.spec.js               # 全量，正常 3 分钟�
 
 ---
 
+## 7.3 磁盘满：SFTP 没有这个状态码，要自己问（5.11.8-bshell.4 起）
+
+- **症状**：界面只写「服务器拒绝写入文件 … 常见原因：磁盘空间不足、配额超限，或该目录是只读挂载」，用户只能自己猜。真实原因常常是第一条，而且是 100%——`statvfs` 实测 `free = 0`。
+- **为什么协议帮不上忙**：SFTP 的 `SSH_FX_FAILURE`（code 4）是 OpenSSH 对所有写入失败的统一回答，磁盘满、配额、只读挂载共用这一个码。想区分只能自己查。
+- **`src/app/server/transfer.js` 的 `probeServerSpace(dirPath, report)`**：调 `sftp.ext_openssh_statvfs`，`freeBytes = f_bavail * f_frsize`、`totalBytes = f_blocks * f_frsize`；**从 `dirPath` 向上最多 8 层祖先**，落到第一个 statvfs 成功的目录——远端目录常常还没创建，直接在它上面查会失败。回调参数名必须是 `report`，叫 `cb` 会撞 `standard` 的 `n/no-callback-literal`。
+- **两处接入**：`tryStat` 拿到源大小后先比一次（不装得下就 `phase='preflight'` 直接拒，不白跑一趟）；`ssh2ScpFolderTransfer` 在打包前用 `scan.size` 比。
+- **`worthProbing` 要放宽**：目录上传走服务器端 `mkdir -p && tar -xf -`，它的 stderr（`No space left on device`）**没有 status code**，光看 `code === 4` 会漏。现在的条件是 `failedWrite || (isUpload && err.code === 4) || /no space left|disk full|quota/i.test(message)`，且 `err.freeBytes` 已有值时不重复探测。
+- **前端 `src/client/common/transfer-error.js`**：`NEARLY_FULL_BYTES = 1 MB`、`free / total < 0.005` 才算「满」，否则退回原来那句并列原因——**空间充足时绝不能误报磁盘满**。新 key：`diskFull`/`diskFullHint`/`diskFullNoPath`/`diskFullNoPathHint`/`phasePreflight`，中英双语。
+- **验证**：文本层 `_tools/check-diskfull.mjs`（四条用例 × 两种语言，含「空间充足不许报满」）；真机 `work/app/probe-upload.js` 与 `work/app/probe-folder.js`（真实 `Transfer` 类，打印 `error.freeBytes`）。
+- **排查现场的工具**：`_tools/diag-sftp.js`（`realpath`/`stat`/`readdir`/`id`/`df -h .`/一次真实 `open+write`）与 `_tools/diag-statvfs.js`。用户凭据在 `%APPDATA%\b-shell\users\default_user\bshell.db`，用 electron 主进程 + `safeStorage.decryptString` 解。
+- **已知边界**：`statvfs@openssh.com` 是 OpenSSH 扩展，少数网关不支持（此时 `freeBytes` 为空，退回通用文案）；配额超限时报的是整个文件系统的剩余空间，不反映用户配额。
+
 ## 8. 发布到 Gitee
 
-当前已发布版本：`v5.11.8-bshell.5`（单文件 84.0 MB：`b-shell-5.11.8-bshell.5-win-x64-portable.7z`，SHA256 `F2C7298FD1A1FB7C6F2E4DDD01348388ABA7E85AC7BB0DB24D8BF10E9F45AA1D`，见 [docs/release-b5.md](docs/release-b5.md)）。上一版 `v5.11.8-bshell.4`（84.0 MB）仍保留。
+当前已发布版本：`v5.11.8-bshell.6`（单文件 84.0 MB：`b-shell-5.11.8-bshell.6-win-x64-portable.7z`，SHA256 `F7E8690C04CB2DE3F5EC39BE4852A5BF249455C0679F7EC377495A4325E66C8B`，见 [docs/release-b6.md](docs/release-b6.md)）。上一版 `v5.11.8-bshell.5`（84.0 MB）仍保留。
 完整复现步骤、耗时与踩坑记录见 [docs/handover.md](docs/handover.md) 第 3 节。
 
 ```powershell
@@ -238,6 +250,8 @@ Remove-Item dxcompiler.dll,dxil.dll,vk_swiftshader.dll,vk_swiftshader_icd.json,v
 - **Node errno 也要翻译**（`EBUSY`/`EACCES`/`ENOSPC`/`EROFS`/`ELOOP`…）。`transfer-error.js` 的 `ERRNO` 表负责这件事，并且优先取 `message` 里那个本地路径——本地读失败的场景里，远端路径对用户没有意义。
 - **进度条要按源大小截断**：tar 归档字节数含头部与填充，恒大于源文件解包大小，不 `Math.min` 会出现「7.2 MB / 7.0 MB」。
 - 目录上传的复现比单文件麻烦：`_tools/sftp-srv.js` 必须实现 `exec`（`mkdir -p && tar -xf -`），命令在 `session.emit('exec', accept, reject, { command })` 的**第三个参数**里，不在 `stream._command`；`uname -s` 这类探针要立即回包，否则 `getRemotePlatform()` 等不到 stdin EOF 会挂死。验证脚本 `work/app/repro-folder-upload.js`（`REMOTE_DIR` 传相对路径，绝对路径会被 `confine()` 二次拼接）。
+
+## 10.2 磁盘满：见 §7.3（同一条经验，两个仓库共用）
 
 ## 11. 已知限制 / 后续可做
 
