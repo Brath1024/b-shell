@@ -28,13 +28,13 @@ b-shell 是一个开源终端 / SSH / SFTP / Telnet / 串口 / RDP / VNC 客户�
 
 最新版本在 [Gitee 发行版](https://gitee.com/Guoqing-Li/b-shell/releases) 下载，官网：[bshell.brath.cn](https://bshell.brath.cn/)。GitHub 镜像只同步源码，不提供发行包。
 
-当前版本 **5.11.8-bshell.6**：<https://gitee.com/Guoqing-Li/b-shell/releases/tag/v5.11.8-bshell.6>
+当前版本 **5.11.8-bshell.7**：<https://gitee.com/Guoqing-Li/b-shell/releases/tag/v5.11.8-bshell.7>
 
-> 发行版只提供**一个文件**（84.0 MB，未分包）：`b-shell-5.11.8-bshell.6-win-x64-portable.7z`。Gitee 单个资产上限 100 MB，这一版已经压到限制以内，不再需要分卷。
+> 发行版只提供**一个文件**（90.2 MB，未分包）：`b-shell-5.11.8-bshell.7-win-x64-portable.7z`。Gitee 单个资产上限 100 MB，这一版已经压到限制以内，不再需要分卷。
 
 | 平台 | 产物 |
 | --- | --- |
-| Windows x64（免安装，推荐） | `b-shell-5.11.8-bshell.6-win-x64-portable.7z`（84.0 MB，单文件）—— 用 7-Zip 解压到任意目录，双击 `b-shell.exe` |
+| Windows x64（免安装，推荐） | `b-shell-5.11.8-bshell.7-win-x64-portable.7z`（90.2 MB，单文件）—— 用 7-Zip 解压到任意目录，双击 `b-shell.exe` |
 | macOS（Apple Silicon / Intel） | 官网 [`-mac-arm64.dmg`](https://bshell.brath.cn/downloads/b-shell-5.11.8-bshell.3-mac-arm64.dmg)（116 MiB）/ [`-mac-x64.dmg`](https://bshell.brath.cn/downloads/b-shell-5.11.8-bshell.3-mac-x64.dmg)（120 MiB），双击挂载后拖进「应用程序」；macOS 包仍停留在 `5.11.8-bshell.3`，本次只更新了 Windows 包 |
 | Linux | `b-shell-<version>-linux-*.AppImage` / `.deb` |
 

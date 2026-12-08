@@ -162,7 +162,8 @@ node --test src/test/unit-ci/*.spec.js               # 全量，正常 3 分钟�
 
 ## 8. 发布到 Gitee
 
-当前已发布版本：`v5.11.8-bshell.6`（单文件 84.0 MB：`b-shell-5.11.8-bshell.6-win-x64-portable.7z`，SHA256 `F7E8690C04CB2DE3F5EC39BE4852A5BF249455C0679F7EC377495A4325E66C8B`，见 [docs/release-b6.md](docs/release-b6.md)）。上一版 `v5.11.8-bshell.5`（84.0 MB）仍保留。
+当前已发布版本：`v5.11.8-bshell.7`（单文件 90.2 MB：`b-shell-5.11.8-bshell.7-win-x64-portable.7z`，SHA256 `C6C583F3EBF31292DAB2348D6A761E9031E9CD2A04D84C702F09F54A90AA58CC`，见 [docs/release-b7.md](docs/release-b7.md)）。上一版 `v5.11.8-bshell.6`（84.0 MB）仍保留；**.7 之前所有的 SFTP 覆盖同名文件都会失败**，别让用户继续用旧包。
+> .7 体积涨到 90.2 MB 是因为本机 64 位 7-Zip（`%TEMP%\7z24`）已丢失，改用了 32 位 7-Zip + `-md=64m`（90.2 MB vs 87.8 MB）。重装 64 位包可回到 ~88 MB。
 完整复现步骤、耗时与踩坑记录见 [docs/handover.md](docs/handover.md) 第 3 节。
 
 ```powershell
