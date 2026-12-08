@@ -240,6 +240,7 @@ Remove-Item dxcompiler.dll,dxil.dll,vk_swiftshader.dll,vk_swiftshader_icd.json,v
 ## 10.1 SFTP 传输失败的正确姿势（5.11.8-bshell.4 起，.5 补目录上传）
 
 - 上传先写 `<目标>.bshell-part`，成功才 `rename`，失败 `unlink`。**不要改回直接 `dst.open(dstPath,"w")`**：那样失败会留 0 字节空壳，还会在开始瞬间截断服务器上已有的同名文件。
+- **覆盖已有文件必须走 `posix-rename@openssh.com`（5.11.8-bshell.7 起）**。OpenSSH 自带的 `sftp-server` 对 `SSH_FXP_RENAME` 做了 `RENAME_NOREPLACE` 语义：目标名已存在就回 `SSH_FX_FAILURE`（code 4），用户看到的是「服务器拒绝写入…常见原因：磁盘空间不足」，而权限和空间一切正常。判据是**只有重复上传同一个文件名才复现**，首发上传全部成功。`renamePartial` 现在优先 `dst.ext_openssh_rename`（`posix-rename`，会替换）；服务器没这个扩展时先试普通 `rename`（新文件本来就成功），失败才 `unlink` 旧名再 rename。验证：`work/app/probe-rename-upload.js`（真 `Transfer` 类，先写 12 字节旧文件再覆盖 200 KB，两种路径各跑一次，断言内容一致且没有 `.bshell-part` 残留），跑法 `electron work/app/probe-rename-upload.js`，`FALLBACK=1` 走无扩展分支。
 - 错误必须带 `code`/`remotePath`/`direction`/`phase` 四件套（`src/app/server/transfer.js` 的 `onError`），前端 `src/client/common/transfer-error.js` 负责翻译成人话。只发 `message` 会让用户看到 `Failure` 这种状态码名字。
 - 并发写窗口 16（原 64）。64 × 32 KB 的密度会让不少服务器/网关回 `SSH_FX_FAILURE`，且**小文件因为窗口自动收窄而看不出来**，只在 2 MB 以上暴露。
 - 复现/验证：`_tools/sftp-srv.js`（`REJECT_WRITE=65536` 让服务器从该偏移起对 WRITE 回 FAILURE）+ `work/app/repro-upload.js`。**`repro-upload.js` 必须放在 `work/app` 跑**，因为它 require 的 `runtime-constants.js` 需要同目录 package.json。

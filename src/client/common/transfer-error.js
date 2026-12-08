@@ -81,7 +81,7 @@ const DICT = {
     permissionDenied: '没有权限写入文件 {path}',
     permissionDeniedHint: '检查该目录的属主和权限，或换一个有写权限的目录。',
     failure: '服务器拒绝写入文件 {path}',
-    failureHint: '常见原因：磁盘空间不足、配额超限，或该目录是只读挂载。',
+    failureHint: '常见原因：目标位置已有同名文件而服务器不允许覆盖、没有写权限，或磁盘空间不足。',
     diskFull: '服务器磁盘已满，无法写入 {path}',
     diskFullHint: '该分区剩余 {free}，总共 {total}。这不是权限或网络问题——服务器上确实没有空间了，清理空间或换一台机器再传。',
     diskFullNoPath: '服务器磁盘已满，无法写入',
@@ -95,6 +95,7 @@ const DICT = {
     phaseOpen: '打开目标文件失败',
     phaseWrite: '写数据失败',
     phaseRename: '写入完成后重命名失败',
+    renameHint: '目标位置已有同名文件，而这个服务器不允许直接覆盖。先删掉服务器上的同名文件再传即可；新版客户端会自动覆盖。',
     phaseStat: '读取源文件信息失败',
     phasePreflight: '传输前检查目标空间时失败',
     noSuchFileNoPath: '服务器上没有这个路径',
@@ -130,7 +131,7 @@ const DICT = {
     permissionDenied: 'No permission to write {path}',
     permissionDeniedHint: 'Check the owner and mode of that directory, or pick a writable one.',
     failure: 'The server refused to write {path}',
-    failureHint: 'Usually a full disk, an exceeded quota, or a read-only mount.',
+    failureHint: 'Usually a file of that name is already there and the server will not overwrite it, no write permission, or no free space.',
     diskFull: 'The server is out of disk space, so {path} was not written',
     diskFullHint: 'The filesystem has {free} free of {total}. This is not a permission or network problem -- the machine really has no room left. Free some space there, or upload to another host.',
     diskFullNoPath: 'The server is out of disk space',
@@ -144,6 +145,7 @@ const DICT = {
     phaseOpen: 'failed to open the destination',
     phaseWrite: 'failed while writing data',
     phaseRename: 'failed to rename after writing',
+    renameHint: 'A file of that name is already there and this server refuses to overwrite it. Delete the old copy and upload again; the current client replaces it automatically.',
     phaseStat: 'failed to read the source file',
     phasePreflight: 'failed the free-space check before transferring',
     noSuchFileNoPath: 'That path does not exist on the server',
@@ -292,6 +294,9 @@ export const humanizeTransferError = (error) => {
   }
   if (phase) {
     parts.push(dict[phase])
+  }
+  if (error.phase === 'rename' && dict.renameHint) {
+    parts.push(dict.renameHint)
   }
   // A folder upload can drop locked files and still succeed; say how many so
   // "the count does not match" is never a mystery.

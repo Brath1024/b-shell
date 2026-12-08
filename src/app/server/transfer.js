@@ -319,13 +319,48 @@ class Transfer {
     return this.openDstPath
   }
 
+  // Not every SFTP server replaces on SSH_FXP_RENAME. OpenSSH's own
+  // sftp-server answers FAILURE (code 4) when the destination name is already
+  // taken, which surfaces to the user as "the server refused the write" even
+  // though permissions and free space are fine. Re-uploading a file that is
+  // already there is the usual way to hit it, so the swap needs to replace
+  // explicitly instead of trusting the plain rename.
+  // posix-rename@openssh.com is the extension that replaces; for servers
+  // without it, unlink the old name first and rename again.
   renamePartial = (cb) => {
     const tmp = this.tmpDstPath
+    const dstPath = this.dstPath
     this.tmpDstPath = undefined
     if (!tmp || !this.dst || !this.dst.rename) {
       return cb()
     }
-    this.dst.rename(tmp, this.dstPath, err => cb(err))
+    const dst = this.dst
+    const unlinkThenRename = () => {
+      if (!dst.unlink) {
+        return cb()
+      }
+      dst.unlink(dstPath, () => {
+        dst.rename(tmp, dstPath, err => cb(err))
+      })
+    }
+    if (typeof dst.ext_openssh_rename === 'function') {
+      return dst.ext_openssh_rename(tmp, dstPath, err => {
+        if (!err) {
+          return cb()
+        }
+        // Some servers advertise the extension but still refuse; the unlink
+        // path below is the last resort rather than a retry of the same call.
+        unlinkThenRename()
+      })
+    }
+    // No extension: a plain rename already works whenever the name is free,
+    // so only pay for the unlink when the server actually refused.
+    dst.rename(tmp, dstPath, err => {
+      if (!err) {
+        return cb()
+      }
+      unlinkThenRename()
+    })
   }
 
   discardPartial = (cb) => {
